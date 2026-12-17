@@ -1,0 +1,103 @@
+# 保存到 .github/workflows/ponwrt-check.yml 。仅在网页上手动启动。
+# 不向路由器写入任何内容，不打包、不改写 .vermagic。
+name: PonWrt 配置对照
+'on':
+  workflow_dispatch:
+permissions: {}
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      LC_ALL: C
+      SOURCE: '18d7b41026db4c26fb0b7ccda8866b9a2fe48779'
+      ROUTER: 'bbfbf7161a5da067bb013b5c75504440'
+      RUN1: '3ba00988884e1f30e56c2ff522f1666d'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: 获取首次试编使用的源码
+        run: |
+          set -euo pipefail
+          git init -q src
+          git -C src fetch --depth=1 --no-tags https://github.com/pbs05/ponwrt.git "$SOURCE"
+          git -C src checkout --detach FETCH_HEAD
+          test "$(git -C src rev-parse HEAD)" = "$SOURCE"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential bison flex gawk gettext \
+            libncurses-dev libssl-dev zlib1g-dev rsync file wget unzip python3 python3-setuptools \
+            libelf-dev python3-pyelftools libtool swig subversion
+      - name: 收集当前软件包元数据
+        working-directory: src
+        run: |
+          set -euo pipefail
+          mkdir -p ../report
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          git rev-parse HEAD > ../report/source.txt
+          for dir in feeds/*/; do
+            if [[ -e "$dir.git" ]]; then
+              printf '%s %s\n' "$dir" "$(git -C "$dir" rev-parse HEAD)"
+            fi
+          done | tee ../report/feeds.txt
+          test -s configs/an7581.config
+          grep -Fx '# CONFIG_PACKAGE_kmod-fs-ntfs3 is not set' configs/an7581.config
+          for variant in base ntfs; do
+            cp configs/an7581.config .config
+            if [[ "$variant" = ntfs ]]; then
+              sed -i '/^# CONFIG_PACKAGE_kmod-fs-ntfs3 is not set$/d' .config
+              echo 'CONFIG_PACKAGE_kmod-fs-ntfs3=m' >> .config
+            fi
+            make defconfig
+            grep -qx 'CONFIG_TARGET_airoha_an7581=y' .config
+            grep -qx 'CONFIG_LINUX_6_18=y' .config
+            cp .config "../report/$variant.config"
+            grep -E '^(Package:|Kernel-Config:)' tmp/.packageinfo > "../report/$variant.packages"
+          done
+          grep -Fx '# CONFIG_PACKAGE_kmod-fs-ntfs3 is not set' ../report/base.config
+          grep -Fx 'CONFIG_PACKAGE_kmod-fs-ntfs3=m' ../report/ntfs.config
+      - name: 对照原始模板和启用 NTFS3 后的配置
+        working-directory: src
+        run: |
+          set -euo pipefail
+          # 依据本提交 include/target.mk、include/kernel-defaults.mk 计算，不构建工具链。
+          out=../report
+          test ! -e target/linux/airoha/config-6.18
+          test ! -e target/linux/airoha/config-default
+          test ! -e env/kernel-config
+          for v in base ntfs; do
+            perl scripts/kconfig.pl + target/linux/generic/config-6.18 target/linux/airoha/an7581/config-6.18 > "$out/$v.target"
+            awk '/^(#[[:space:]]+)?CONFIG_KERNEL/{sub("CONFIG_KERNEL_","CONFIG_");print}' "$out/$v.config" >> "$out/$v.target"
+            printf '%s\n' '# CONFIG_KALLSYMS_EXTRA_PASS is not set' '# CONFIG_KALLSYMS_ALL is not set' 'CONFIG_KALLSYMS_UNCOMPRESSED=y' >> "$out/$v.target"
+            perl scripts/package-metadata.pl kconfig "$out/$v.packages" "$out/$v.config" 6.18 > "$out/$v.override"
+            perl scripts/kconfig.pl 'm+' '+' "$out/$v.target" /dev/null "$out/$v.override" |
+              grep -v INITRAMFS | grep '=[ym]' | LC_ALL=C sort > "$out/$v.flags"
+            md5sum "$out/$v.flags" | cut -d' ' -f1 > "$out/$v.id"
+          done
+          grep -Fx 'CONFIG_NTFS3_FS=m' "$out/ntfs.flags"
+          diff -u --label base --label ntfs "$out/base.flags" "$out/ntfs.flags" > "$out/changes.diff" || test "$?" -eq 1
+          base=$(cat "$out/base.id")
+          ntfs=$(cat "$out/ntfs.id")
+          {
+            echo '### PonWrt 配置对照结果'
+            echo '此任务只做诊断。绿色勾表示对照完成，不代表模块可安装。'
+            echo '~~~'
+            printf 'router      %s\nbase        %s\nfirst_run   %s\nntfs        %s\n' "$ROUTER" "$base" "$RUN1" "$ntfs"
+            cat "$out/changes.diff"
+            echo '~~~'
+            if [[ "$ntfs" != "$RUN1" ]]; then
+              echo '尚未复现第一次试编。需检查 feeds 版本和配置生成过程。'
+            elif [[ "$base" == "$ROUTER" ]]; then
+              echo '两个标识均已复现。请查看上方差异，新增选项改变了构建标识。'
+            else
+              echo '复现了试编，但模板与路由器不符。还需要核对原始固件构建配置。'
+            fi
+          } | tee "$out/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          cat "$out/summary.md"
+      - name: 保存对照记录
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ponwrt-config-comparison
+          path: report/
+          retention-days: 5

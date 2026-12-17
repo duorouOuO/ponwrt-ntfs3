@@ -1,0 +1,226 @@
+# 保存为 .github/workflows/ponwrt-ntfs3-v2.yml，在 Actions 中手动运行。
+# 编译复核用候选模块。不会连接设备，不刷机，不改写任何内核标识。
+# feeds 固定在已验证的配置对照任务版本，不声称是原厂 feeds。
+name: PonWrt NTFS3 v2
+'on':
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: ponwrt-ntfs3
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    defaults:
+      run:
+        shell: bash
+    env:
+      REV: '18d7b41026db4c26fb0b7ccda8866b9a2fe48779'
+      KERNEL: '6.18.52'
+      EXPECTED: 'bbfbf7161a5da067bb013b5c75504440'
+      EXPECT_FLAGS: '6bd1ff220b3e50048fc58742049ea433a7513141869029e747dc7a2d81c76a09'
+      MAGIC: '6.18.52 SMP mod_unload aarch64'
+      LC_ALL: C
+    steps:
+      - name: 取回原版源码
+        run: |
+          set -euo pipefail
+          mkdir report
+          git init -q src
+          git -C src fetch --no-tags --depth 1 https://github.com/pbs05/ponwrt.git "$REV"
+          git -C src checkout --detach FETCH_HEAD
+          test "$(git -C src rev-parse HEAD)" = "$REV"
+          git -C src rev-parse HEAD > report/revision.txt
+      - name: 准备临时 Linux 构建机
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            autoconf automake autopoint bc binutils bison build-essential bzip2 \
+            ccache clang cmake cpio device-tree-compiler file flex gawk gettext \
+            gcc-multilib g++-multilib git gperf help2man intltool libelf-dev \
+            libglib2.0-dev libgmp-dev libgnutls28-dev libltdl-dev libmpc-dev \
+            libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev lld llvm ninja-build patch pkgconf python3 \
+            python3-ply python3-docutils python3-pyelftools python3-setuptools \
+            re2c rsync scons squashfs-tools subversion swig texinfo unzip wget \
+            xxd xz-utils zlib1g-dev zstd kmod openssl
+          df -h .
+      - name: 固定已验证的软件源并恢复 11 个模块选项
+        working-directory: src
+        run: |
+          set -euo pipefail
+          cat > ../report/feeds.txt <<'PINS'
+          luci 5ee584a3bab1e8766c1adc9e0aae260ee766584d
+          packages 1b1c520da8b5249c6c902e42bf6685c21c5e4d55
+          pon_drivers 47ad31349807099cf84c8ca9fb1a3f10120ef9ee
+          pon_userspace a903fcc80f4b89f9b9e59a02d3ba1fc5550819a5
+          routing ea8633da9c461a9bdc62a0323439d31180762e03
+          telephony 06feffc2c154993f555b43756ef7db6dd7e58225
+          video 55ed35b106afe87ce287fc5362509460d395a80f
+          PINS
+          awk 'NR==FNR{rev[$1]=$2;next} $1=="src-git" && ($2 in rev){print $1,$2,$3 "^" rev[$2]}' ../report/feeds.txt feeds.conf.default > feeds.conf
+          test "$(wc -l < feeds.conf)" -eq 7
+          ./scripts/feeds update -a
+          while read -r name sha; do
+            test "$(git -C "feeds/$name" rev-parse HEAD)" = "$sha"
+          done < ../report/feeds.txt
+          ./scripts/feeds install -a
+          cat > ../report/extra.txt <<'MODS'
+          kmod-ip6tables
+          kmod-ipt-conntrack
+          kmod-ipt-conntrack-extra
+          kmod-ipt-core
+          kmod-ipt-ipopt
+          kmod-ipt-ipset
+          kmod-iptables
+          kmod-nf-conncount
+          kmod-nf-ipt
+          kmod-nf-ipt6
+          kmod-nft-compat
+          MODS
+          cp configs/an7581.config .config
+          while read -r m; do
+            sed -i -E "/^(# )?CONFIG_PACKAGE_${m}(=| )/d" .config
+            echo "CONFIG_PACKAGE_${m}=m" >> .config
+          done < ../report/extra.txt
+          make defconfig
+          grep -qx 'CONFIG_TARGET_airoha_an7581=y' .config
+          grep -qx 'CONFIG_GCC_VERSION="14.4.0"' .config
+          grep -qx 'CONFIG_TARGET_ARCH_PACKAGES="aarch64_cortex-a53"' .config
+          grep -qx '# CONFIG_PACKAGE_kmod-fs-ntfs3 is not set' .config
+          while read -r m; do grep -Ex "CONFIG_PACKAGE_${m}=[my]" .config; done < ../report/extra.txt
+      - name: 编译前核验内核选项
+        working-directory: src
+        run: |
+          set -euo pipefail
+          out=../report
+          perl scripts/kconfig.pl + target/linux/generic/config-6.18 target/linux/airoha/an7581/config-6.18 > "$out/target"
+          awk '/^(#[[:space:]]+)?CONFIG_KERNEL/{sub("CONFIG_KERNEL_","CONFIG_");print}' .config >> "$out/target"
+          printf '%s\n' '# CONFIG_KALLSYMS_EXTRA_PASS is not set' '# CONFIG_KALLSYMS_ALL is not set' 'CONFIG_KALLSYMS_UNCOMPRESSED=y' >> "$out/target"
+          perl scripts/package-metadata.pl kconfig tmp/.packageinfo .config 6.18 > "$out/override"
+          perl scripts/kconfig.pl 'm+' '+' "$out/target" /dev/null "$out/override" |
+            grep -v INITRAMFS | grep '=[ym]' | LC_ALL=C sort > "$out/flags"
+          md5sum "$out/flags" | tee "$out/precheck.txt"
+          test "$(md5sum "$out/flags" | cut -d' ' -f1)" = "$EXPECTED"
+          test "$(sha256sum "$out/flags" | cut -d' ' -f1)" = "$EXPECT_FLAGS"
+      - name: 编译原配置的工具链和内核
+        working-directory: src
+        run: |
+          set -euo pipefail
+          for goal in tools/install toolchain/install target/linux/compile; do
+            echo "== $goal =="
+            df -h .
+            make -j"$(nproc)" "$goal" V=s 2>&1 | tail -n 100
+          done
+      - name: 校验真实构建标识和 NTFS3 所需的内核功能
+        working-directory: src
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          dirs=("$PWD"/build_dir/target-*/linux-airoha_an7581/linux-"$KERNEL")
+          test "${#dirs[@]}" -eq 1
+          K="${dirs[0]}"
+          test -s "$K/Module.symvers"
+          test "$(cat "$K/include/config/kernel.release")" = "$KERNEL"
+          cat "$K/.vermagic" | tee ../report/built-id.txt
+          test "$(cat "$K/.vermagic")" = "$EXPECTED"
+          grep '=[ym]' "$K/.config.set" | LC_ALL=C sort > ../report/built.flags
+          cmp ../report/flags ../report/built.flags
+          for flag in MODULES MODULE_UNLOAD BUFFER_HEAD NLS LEGACY_DIRECT_IO; do
+            grep -Fx "CONFIG_${flag}=y" "$K/.config"
+          done
+          if grep -Eq '^CONFIG_(NTFS3_FS|NTFS_FS|MODVERSIONS|MODULE_SIG_FORCE)=[ym]' "$K/.config"; then
+            echo "::error::基础内核选项异常，停止。"
+            exit 1
+          fi
+          sha256sum "$K/.config" "$K/.vermagic" "$K/Module.symvers" > "$RUNNER_TEMP/base.sha256"
+          echo "K=$K" >> "$GITHUB_ENV"
+      - name: 使用内核自己的 Kbuild 单独编译 NTFS3
+        working-directory: src
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          cc=("$PWD"/staging_dir/toolchain-*/bin/aarch64-openwrt-linux-musl-gcc)
+          if [[ ${#cc[@]} -eq 0 ]]; then cc=("$PWD"/staging_dir/toolchain-*/bin/aarch64-openwrt-linux-gcc); fi
+          test "${#cc[@]}" -eq 1
+          prefix="${cc[0]%gcc}"
+          export STAGING_DIR="$(dirname "$(dirname "${cc[0]}")")"
+          export PATH="$STAGING_DIR/bin:$PWD/staging_dir/host/bin:$PATH"
+          test "$("${prefix}gcc" -dumpfullversion)" = 14.4.0
+          ext="$PWD/ntfs3-external"
+          mkdir "$ext"
+          cp "$K"/fs/ntfs3/*.[ch] "$K/fs/ntfs3/Makefile" "$ext/"
+          # 仅向外部目录的 Makefile 指定模块目标，基础内核保持不变。
+          make -j"$(nproc)" -C "$K" ARCH=arm64 CROSS_COMPILE="$prefix" \
+            M="$ext" CONFIG_NTFS3_FS=m KERNELRELEASE="$KERNEL" modules
+          sha256sum -c "$RUNNER_TEMP/base.sha256"
+          test -s "$ext/ntfs3.ko"
+          "${prefix}strip" --strip-debug -o "$RUNNER_TEMP/ntfs3.ko" "$ext/ntfs3.ko"
+          ko="$RUNNER_TEMP/ntfs3.ko"
+          "${prefix}nm" -u "$ko" > ../report/undefined-symbols.txt
+          modinfo "$ko" | tee ../report/modinfo.txt
+          test "$(modinfo -F name "$ko")" = ntfs3
+          test "$(modinfo -F vermagic "$ko" | xargs)" = "$MAGIC"
+          test "$(modinfo -F vermagic "$K/fs/exfat/exfat.ko" | xargs)" = "$MAGIC"
+          test -z "$(modinfo -F depends "$ko")"
+          readelf -h "$ko" | grep -E 'Machine:.*AArch64'
+          python3 - "$ko" <<'PY'
+          import pathlib,struct,sys
+          d=pathlib.Path(sys.argv[1]).read_bytes()
+          assert d[:6]==b'\x7fELF\x02\x01'
+          pos=struct.unpack_from('<Q',d,40)[0]
+          size,n,table=struct.unpack_from('<HHH',d,58)
+          sections=[struct.unpack_from('<IIQQQQ',d,pos+i*size) for i in range(n)]
+          off=sections[table][4]
+          lengths={d[off+s[0]:].split(b'\0',1)[0]:s[5] for s in sections}
+          assert lengths[b'.gnu.linkonce.this_module']==0x2c0, 'module structure mismatch'
+          PY
+          mkdir ../candidate
+          cp "$ko" ../candidate/
+          (cd ../candidate && sha256sum ntfs3.ko > SHA256SUMS)
+      - name: 保存单独的模块供复核
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ntfs3-module-review
+          path: candidate/
+          retention-days: 7
+          if-no-files-found: error
+      - name: 制作独立的测试 APK，不自动加载
+        working-directory: src
+        run: |
+          set -euo pipefail
+          apk="$PWD/staging_dir/host/bin/apk"
+          test -x "$apk"
+          dep="kernel=$KERNEL~$(cat "$K/.vermagic")-r1"
+          test "$dep" = "kernel=6.18.52~$EXPECTED-r1"
+          dest="$RUNNER_TEMP/ntfs3-root"
+          install -Dm644 ../candidate/ntfs3.ko "$dest/lib/modules/$KERNEL/ntfs3.ko"
+          mkdir ../test-package
+          tmpkey=$(mktemp -d)
+          trap 'rm -f "$tmpkey/private.pem"' EXIT
+          openssl ecparam -name prime256v1 -genkey -noout -out "$tmpkey/private.pem"
+          openssl pkey -in "$tmpkey/private.pem" -pubout -out ../test-package/ntfs3-test-public.pem
+          pkg="../test-package/kmod-fs-ntfs3-external-$KERNEL-r1.apk"
+          "$apk" mkpkg --info 'name:kmod-fs-ntfs3-external' --info "version:$KERNEL-r1" \
+            --info 'description:Experimental external NTFS3 module for PonWrt AN7581' \
+            --info 'arch:aarch64_cortex-a53' --info 'license:GPL-2.0-only' \
+            --info "depends:$dep kmod-nls-base" --files "$dest" --sign "$tmpkey/private.pem" --output "$pkg"
+          "$apk" --keys-dir "$PWD/../test-package" verify "$pkg"
+          (cd ../test-package && sha256sum *.apk *.pem > SHA256SUMS)
+          echo '仅供复核。APK 使用本次构建的临时密钥签名，非原厂签名。尚未进行硬件加载和只读挂载测试。' >> "$GITHUB_STEP_SUMMARY"
+      - name: 保存自签名测试包与公钥
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ntfs3-test-apk
+          path: test-package/
+          if-no-files-found: error
+          retention-days: 7
+      - name: 保存检查记录
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ntfs3-v2-report
+          path: report/
+          retention-days: 7

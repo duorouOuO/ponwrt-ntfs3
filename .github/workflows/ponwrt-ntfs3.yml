@@ -1,0 +1,135 @@
+# 放在自己仓库的 .github/workflows/ponwrt-ntfs3.yml，手动触发。
+# 只在 GitHub 托管的临时机器编译。无需上传路由器备份、密钥或网络配置。
+# 这是试编。原始 feeds 锁定文件未知，仓库模板可能与出厂构建不同。
+name: PonWrt NTFS3 试编
+'on':
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: ponwrt-ntfs3
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    defaults:
+      run:
+        shell: bash
+    env:
+      REV: '18d7b41026'
+      KERNEL: '6.18.52'
+      EXPECTED: 'bbfbf7161a5da067bb013b5c75504440'
+      LC_ALL: C
+    steps:
+      - name: 解析短提交号并固定完整提交
+        run: |
+          set -euo pipefail
+          mkdir report
+          echo '尚未通过兼容性检查，请勿安装。' > report/status.txt
+          url=https://github.com/pbs05/ponwrt.git
+          sha=$(curl --fail --silent --show-error --retry 3 \
+            "https://api.github.com/repos/pbs05/ponwrt/commits/$REV" | jq -er '.sha')
+          [[ "$sha" =~ ^[0-9a-f]{40}$ && "$sha" == "$REV"* ]]
+          git init -q src
+          git -C src fetch --no-tags --depth 1 "$url" "$sha"
+          git -C src checkout --detach FETCH_HEAD
+          test "$(git -C src rev-parse HEAD)" = "$sha"
+          git -C src log -1 --format='%H %cI' | tee report/source.txt
+          test -s src/configs/an7581.config
+          df -h .
+      - name: 准备临时 Linux 构建机
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            autoconf automake autopoint bc binutils bison build-essential bzip2 \
+            ccache clang cmake cpio device-tree-compiler file flex gawk gettext \
+            gcc-multilib g++-multilib git gperf help2man intltool libelf-dev \
+            libglib2.0-dev libgmp-dev libgnutls28-dev libltdl-dev libmpc-dev \
+            libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev lld llvm ninja-build patch pkgconf python3 \
+            python3-ply python3-docutils python3-pyelftools python3-setuptools \
+            re2c rsync scons squashfs-tools subversion swig texinfo unzip wget \
+            xxd xz-utils zlib1g-dev zstd
+          df -h .
+      - name: 载入 AN7581 模板并选择 NTFS3
+        working-directory: src
+        run: |
+          set -euo pipefail
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          for dir in feeds/*/; do
+            if [[ -e "$dir.git" ]]; then
+              printf '%s %s\n' "$dir" "$(git -C "$dir" rev-parse HEAD)"
+            fi
+          done > ../report/feed-revisions.txt
+          sed -E '/^(# )?CONFIG_PACKAGE_kmod-fs-ntfs3(=| )/d' configs/an7581.config > .config
+          echo 'CONFIG_PACKAGE_kmod-fs-ntfs3=m' >> .config
+          make defconfig
+          grep -E '^CONFIG_(TARGET_|PACKAGE_kmod-fs-ntfs3=|USE_APK=)' .config > ../report/target.txt
+          grep -qx 'CONFIG_TARGET_airoha_an7581=y' .config
+          grep -qx 'CONFIG_TARGET_ARCH_PACKAGES="aarch64_cortex-a53"' .config
+          grep -Ex 'CONFIG_PACKAGE_kmod-fs-ntfs3=[my]' .config
+          if [[ -f include/kernel-6.18 ]]; then
+            cp include/kernel-6.18 ../report/kernel-version.txt
+            if ! grep -Fq "LINUX_KERNEL_HASH-$KERNEL" include/kernel-6.18; then
+              echo "::warning::未在版本文件中识别到预期内核，后续将严格检查编译产物。"
+            fi
+          fi
+      - name: 交叉编译工具链与内核，不生成刷机镜像
+        working-directory: src
+        run: |
+          set -euo pipefail
+          jobs=$(nproc)
+          for goal in tools/install toolchain/install target/linux/compile; do
+            echo "== $goal =="
+            df -h .
+            make -j"$jobs" "$goal" V=s 2>&1 | tail -n 80
+          done
+      - name: 检查内核版本和构建标识，不符即停止
+        working-directory: src
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          matches=(build_dir/target-*/linux-airoha_an7581/linux-"$KERNEL"/.vermagic)
+          find build_dir -type f -name .vermagic -print -exec cat {} \; > ../report/vermagic.txt
+          test "${#matches[@]}" -eq 1
+          magic="${matches[0]}"
+          actual=$(tr -d '[:space:]' < "$magic")
+          printf 'expected=%s\nactual=%s\n' "$EXPECTED" "$actual" | tee ../report/check.txt
+          if [[ "$actual" != "$EXPECTED" ]]; then
+            echo "::error::构建标识不同，停止打包。请核对原始 config.buildinfo 和 feeds.buildinfo。"
+            exit 1
+          fi
+          grep -qx 'CONFIG_NTFS3_FS=m' "$(dirname "$magic")/.config"
+      - name: 打包并检查 NTFS3 候选包的内核依赖
+        working-directory: src
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" package/kernel/linux/compile V=s 2>&1 | tail -n 80
+          mapfile -t pkgs < <(find bin -type f -name 'kmod-fs-ntfs3-*.apk')
+          test "${#pkgs[@]}" -eq 1
+          pkg="${pkgs[0]}"
+          apktool=staging_dir/host/bin/apk
+          test -x "$apktool"
+          "$apktool" adbdump "$pkg" > ../report/package.txt
+          grep -F "kernel=$KERNEL~$EXPECTED-r1" ../report/package.txt
+          grep -F 'aarch64_cortex-a53' ../report/package.txt
+          mkdir ../candidate
+          cp "$pkg" ../candidate/
+          (cd ../candidate && sha256sum *.apk > SHA256SUMS)
+          echo '初筛通过。自编包仍须复核签名、其他依赖和设备兼容性，请勿强装。' > ../report/status.txt
+      - name: 保存候选包，供复核
+        uses: actions/upload-artifact@v7
+        with:
+          name: ntfs3-candidate
+          path: candidate/
+          if-no-files-found: error
+          retention-days: 5
+      - name: 保存诊断信息
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ponwrt-report
+          path: report/
+          retention-days: 5
